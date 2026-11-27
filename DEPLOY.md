@@ -28,8 +28,8 @@ npm pkg set scripts.test="node --test"
 gcloud run deploy scanner-backend --source . --region us-east4 --no-traffic --tag scanner-upgrade --timeout 75s
 ```
 
-3. On the tagged revision, check `GET /health`, then send a small `POST /scan-apps` batch with a public, recognizable package and a test package that should require verification. Run the same request twice with version and signer details to check the classification cache. Check a known `POST /feedback/batch-lookup` result and confirm the expected service identity is using the existing Firestore project. The `/health` route reports configuration. It does not probe Firestore or OpenAI.
-4. Route traffic to the tested revision. If older Android builds are still sending 15 apps per request, set `MAX_APPS_PER_REQUEST=15` for the rollout. The replacement defaults to 10 and the updated Android client sends at most 10.
+3. On the tagged revision, check `GET /health`, then send a small `POST /scan-apps` batch with a public, recognizable package and a test package that should require verification. Run the same request twice with version and signer details to check the classification cache. Check a known `POST /feedback/batch-lookup` result and confirm the expected service identity is using the existing Firestore project. Also test a scan from an existing Android release, or send a batch of 15 apps using each app's name, package name, and PNG icon. The `/health` route reports configuration. It does not probe Firestore or OpenAI.
+4. Route traffic to the tested revision. Published Android clients can keep sending up to 15 apps in their original request format. The updated client sends at most 10 by default.
 
 ```sh
 gcloud run services update-traffic scanner-backend --region us-east4 --to-tags scanner-upgrade=100
@@ -45,8 +45,9 @@ The service listens on `0.0.0.0` using the Cloud Run-provided `PORT`, with 8080 
 | `INITIAL_SCAN_MODEL` | `gpt-6-luna` | Initial batched classifier. |
 | `ADVANCED_SCAN_MODEL` | `gpt-6.2-sol` | Advanced classifier with Responses API web search. |
 | `SCAN_CONFIDENCE_THRESHOLD` | `0.85` | A lower initial confidence triggers verification. |
-| `MAX_APPS_PER_REQUEST` | `10` | Maximum batch size, configurable from 1 to 15. |
-| `SCAN_CONCURRENT_BATCHES` | `4` | Active scan requests per instance. |
+| `MAX_APPS_PER_REQUEST` | `10` | Maximum batch size for current clients, configurable from 1 to 15. |
+| `MAX_LEGACY_APPS_PER_REQUEST` | `15` | Maximum size for the old app-name, package-name, PNG-only format, configurable from 1 to 15. |
+| `SCAN_CONCURRENT_BATCHES` | `4` | Active scan requests per instance. One additional legacy request per active slot may wait in the queue. |
 | `SCAN_BATCHES_PER_MINUTE` | `60` | Accepted batches per instance per minute. |
 | `SCAN_VERIFICATIONS_PER_MINUTE` | `100` | Advanced requests per instance per minute. |
 | `SCAN_VERIFICATION_CONCURRENCY` | `8` | Concurrent advanced requests per instance. |
@@ -61,10 +62,10 @@ The service listens on `0.0.0.0` using the Cloud Run-provided `PORT`, with 8080 
 | `SCAN_DB_TIMEOUT_MS` | `1500` | Wait limit for scan cache and feedback database operations. |
 | `SCAN_INITIAL_TIMEOUT_MS` | `12000` | Initial Responses request budget, including one retry on HTTP 429 or 503. |
 | `SCAN_ADVANCED_TIMEOUT_MS` | `20000` | Per-app advanced job budget after it starts. |
-| `SCAN_BATCH_TIMEOUT_MS` | `48000` | Overall scan dependency budget per batch. |
+| `SCAN_BATCH_TIMEOUT_MS` | `48000` | Overall scan dependency budget per batch. Legacy requests have at most 40 seconds, including time in the queue, to fit earlier Android client read timeouts. |
 | `SCANNER_ADMIN_TOKEN` | Unset | Optional Bearer token for admin feedback and database bypass. |
 
-Configure a Cloud Run maximum instance count and an OpenAI project budget appropriate for your service. The server limits are per instance. The existing mobile admin flow sends a client-side admin flag. Leaving the optional token unset preserves that legacy flow, and Cloud Run access controls still determine who can reach the service. Setting the token requires a trusted admin client to supply it. The Android app does not embed the token.
+Configure a Cloud Run maximum instance count and an OpenAI project budget appropriate for your service. The server limits are per instance. The existing mobile admin flow sends a client-side admin flag. Leaving the optional token unset preserves that legacy flow, and Cloud Run access controls still determine who can reach the service. Setting the token requires a trusted admin client to supply it. An older client that requests a bypass without the token can still scan with database checks enabled. The Android app does not embed the token.
 
 ## Storage and privacy
 

@@ -19,6 +19,7 @@ const HOUR_MS = 3_600_000;
 const MAX_ICON_BYTES = 128 * 1024;
 const MAX_ICON_PIXELS = 512 * 512;
 const MAX_REASON_LENGTH = 180;
+const LEGACY_BATCH_TIMEOUT_MS = 40_000;
 const VERIFICATION_UNAVAILABLE = "Online verification was unavailable.";
 
 function readNumber(env, key, fallback, min, max, integer = true) {
@@ -40,6 +41,7 @@ export function readConfig(env = process.env) {
     advancedModel: env.ADVANCED_SCAN_MODEL || "gpt-6.2-sol",
     confidenceThreshold: readNumber(env, "SCAN_CONFIDENCE_THRESHOLD", 0.85, 0, 1, false),
     maxApps: number("MAX_APPS_PER_REQUEST", 10, 1, 15),
+    maxLegacyApps: number("MAX_LEGACY_APPS_PER_REQUEST", 15, 1, 15),
     activeBatches: number("SCAN_CONCURRENT_BATCHES", 4, 1, 12),
     batchesPerMinute: number("SCAN_BATCHES_PER_MINUTE", 60, 1, 600),
     verificationsPerMinute: number("SCAN_VERIFICATIONS_PER_MINUTE", 100, 1, 600),
@@ -105,7 +107,12 @@ function adminRequestAllowed(req, config) {
   return supplied.length === expected.length && timingSafeEqual(supplied, expected);
 }
 
-class InvalidRequest extends Error {}
+class InvalidRequest extends Error {
+  constructor(message, maxApps) {
+    super(message);
+    this.maxApps = maxApps;
+  }
+}
 
 function optionalFields(input) {
   const data = {};
@@ -172,13 +179,21 @@ async function checkIcon(icon) {
 }
 
 function readScanRequest(body, config) {
-  if (!Array.isArray(body?.apps) || body.apps.length < 1 || body.apps.length > config.maxApps) {
-    throw new InvalidRequest(`Expected between 1 and ${config.maxApps} apps.`);
+  if (!Array.isArray(body?.apps) || body.apps.length < 1) {
+    throw new InvalidRequest("Expected a non-empty apps array.");
+  }
+  // Published Android versions send only these fields and encode each icon as PNG.
+  const legacy = body.apps.every(item => item && typeof item.appName === "string" &&
+    typeof item.packageName === "string" && typeof item.iconDataUrl === "string" &&
+    item.iconDataUrl.startsWith("data:image/png;base64,") && Object.keys(item).length === 3);
+  const maxApps = legacy ? config.maxLegacyApps : config.maxApps;
+  if (body.apps.length > maxApps) {
+    throw new InvalidRequest("Too many apps in one request.", maxApps);
   }
   if (body.bypassDatabaseCheck !== undefined && typeof body.bypassDatabaseCheck !== "boolean") {
     throw new InvalidRequest("bypassDatabaseCheck must be a boolean.");
   }
-  return body.apps.map((item, index) => {
+  const apps = body.apps.map((item, index) => {
     if (!item || typeof item.appName !== "string" || !item.appName.trim() ||
         item.appName.length > 512 || !validPackage(item.packageName)) {
       throw new InvalidRequest("Each app needs a valid appName and packageName.");
@@ -191,6 +206,7 @@ function readScanRequest(body, config) {
       metadata: optionalFields(item)
     };
   });
+  return { apps, legacy };
 }
 
 function limitConcurrent(max) {
@@ -792,11 +808,17 @@ export function createApp({
 
   const takeBatch = rollingLimit(config.batchesPerMinute, 60_000);
   const takeVerification = rollingLimit(config.verificationsPerMinute, 60_000);
+  const runBatch = limitConcurrent(config.activeBatches);
   const runPlay = limitConcurrent(config.playConcurrency);
   const runAdvanced = limitConcurrent(config.advancedConcurrency);
   const runDb = limitConcurrent(config.activeBatches * 2);
   let nextPlayStart = 0;
-  let activeBatches = 0;
+  let admittedBatches = 0;
+
+  function scannerBusy(res) {
+    res.set("Retry-After", "2");
+    return res.status(429).json({ error: "Scanner is busy. Try again shortly." });
+  }
 
   function databaseOperation(signal, work) {
     const deadline = AbortSignal.timeout(config.dbTimeout);
@@ -866,7 +888,7 @@ export function createApp({
     }
 
     const playSignal = AbortSignal.any([signal, AbortSignal.timeout(config.playTimeout + 3000)]);
-    setMaxListeners(config.maxApps + 4, playSignal);
+    setMaxListeners(apps.length + 4, playSignal);
     const playLookups = new Map();
     await Promise.all(pending.map(async item => {
       if (item.play !== undefined) {
@@ -962,40 +984,47 @@ export function createApp({
 
   app.post("/scan-apps", async (req, res) => {
     try {
-      if (Array.isArray(req.body?.apps) && req.body.apps.length > config.maxApps) {
-        return res.status(400).json({ error: "Too many apps in one request.", maxApps: config.maxApps });
-      }
-      const apps = readScanRequest(req.body, config);
-      const bypass = req.body.bypassDatabaseCheck === true;
-      if (bypass && !adminRequestAllowed(req, config)) {
+      const { apps, legacy } = readScanRequest(req.body, config);
+      const bypassRequested = req.body.bypassDatabaseCheck === true;
+      const bypass = bypassRequested && adminRequestAllowed(req, config);
+      if (bypassRequested && !bypass && !legacy) {
         return res.status(403).json({ error: "Admin authorization is required." });
       }
-      if (activeBatches >= config.activeBatches || !takeBatch()) {
-        res.set("Retry-After", "2");
-        return res.status(429).json({ error: "Scanner is busy. Try again shortly." });
+      // Old clients can send five requests at once and do not retry a busy response.
+      const admissionLimit = legacy ? 2 * config.activeBatches : config.activeBatches;
+      if (admittedBatches >= admissionLimit || !takeBatch()) {
+        return scannerBusy(res);
       }
 
-      activeBatches++;
+      admittedBatches++;
       const started = performance.now();
       const disconnect = new AbortController();
-      const signal = AbortSignal.any([disconnect.signal, AbortSignal.timeout(config.batchTimeout)]);
-      setMaxListeners(config.maxApps + 4, signal);
+      const timeout = legacy ? Math.min(config.batchTimeout, LEGACY_BATCH_TIMEOUT_MS) : config.batchTimeout;
+      const signal = AbortSignal.any([disconnect.signal, AbortSignal.timeout(timeout)]);
+      setMaxListeners(apps.length + 4, signal);
       const abortIfClosed = () => {
         if (!res.writableEnded) disconnect.abort();
       };
       res.on("close", abortIfClosed);
       const metrics = {
-        event: "app_scan_batch", count: apps.length, cacheHits: 0, adminOverrides: 0,
+        event: "app_scan_batch", count: apps.length, legacy, cacheHits: 0, adminOverrides: 0,
         playCacheHits: 0, playUnavailable: 0, initialFailed: false, verificationAttempts: 0,
         verified: 0, verificationUnavailable: 0
       };
 
+      let startedWork = false;
       try {
-        await Promise.all(apps.map(app => checkIcon(app.icon)));
-        const results = await scanApps(apps, bypass, signal, metrics);
+        const results = await runBatch(signal, async () => {
+          startedWork = true;
+          await Promise.all(apps.map(app => checkIcon(app.icon)));
+          return scanApps(apps, bypass, signal, metrics);
+        });
         if (!res.destroyed) res.json({ results });
+      } catch (error) {
+        if (!startedWork && signal.aborted && !res.destroyed) return scannerBusy(res);
+        throw error;
       } finally {
-        activeBatches--;
+        admittedBatches--;
         res.off("close", abortIfClosed);
         const durationMs = Math.max(1, Math.round(performance.now() - started));
         logger.info(JSON.stringify({
@@ -1004,7 +1033,9 @@ export function createApp({
       }
     } catch (error) {
       if (res.destroyed) return;
-      if (error instanceof InvalidRequest) return res.status(400).json({ error: error.message });
+      if (error instanceof InvalidRequest) {
+        return res.status(400).json({ error: error.message, maxApps: error.maxApps });
+      }
       logFailure("scan batch", error);
       res.status(500).json({ error: "The scan could not be completed." });
     }

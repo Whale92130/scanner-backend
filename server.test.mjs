@@ -232,7 +232,7 @@ test("accepts legacy payloads and rejects invalid counts, identities, metadata a
   assert.equal((await h.scan([{ ...legacy, iconDataUrl: `data:image/webp;base64,${webp.toString("base64")}` }])).status, 200);
   assert.equal((await h.scan([legacy, legacy])).body.results.length, 2);
   assert.equal((await h.scan([{ appName: "No icon", packageName: "dev.example.noicon" }])).status, 200);
-  const limit = await h.scan(Array(11).fill(legacy));
+  const limit = await h.scan(Array(11).fill(app("dev.example.modern")));
   assert.equal(limit.status, 400);
   assert.equal(limit.body.maxApps, 10);
   for (const invalid of [
@@ -246,6 +246,75 @@ test("accepts legacy payloads and rejects invalid counts, identities, metadata a
     { ...legacy, isSystemApp: "yes" },
     { ...legacy, requestedPermissions: ["${not-a-permission}"] }
   ]) assert.equal((await h.scan([invalid])).status, 400);
+});
+
+test("accepts a released Android client's 15-app scan and keeps the modern limit at 10", async t => {
+  const h = await start(t);
+  const apps = Array.from({ length: 15 }, (_, i) => ({
+    appName: `Legacy app ${i}`, packageName: `dev.example.legacy${i}`, iconDataUrl
+  }));
+  const { status, body } = await h.scan(apps, { bypassDatabaseCheck: false });
+  assert.equal(status, 200);
+  assert.deepEqual(body.results.map(row => [row.appName, row.packageName]), apps.map(row => [row.appName, row.packageName]));
+  for (const result of body.results) {
+    assert.deepEqual(Object.keys(result).sort(), ["appName", "category", "confidence", "packageName", "reasons", "suspicious"]);
+  }
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0].items.length, 15);
+  const missingFlag = await h.scan(apps);
+  assert.equal(missingFlag.status, 200);
+  const oversizedLegacy = await h.scan([...apps, apps[0]]);
+  assert.equal(oversizedLegacy.status, 400);
+  assert.equal(oversizedLegacy.body.maxApps, 15);
+  const mixedBatch = await h.scan([app("dev.example.modern"), ...apps.slice(0, 10)]);
+  assert.equal(mixedBatch.status, 400);
+  assert.equal(mixedBatch.body.maxApps, 10);
+});
+
+test("queues five concurrent scans from a released background worker without exceeding active capacity", async t => {
+  let active = 0;
+  let peak = 0;
+  const batches = Array.from({ length: 5 }, (_, batch) =>
+    Array.from({ length: 5 }, (_, i) => ({
+      appName: `Legacy ${batch}-${i}`, packageName: `dev.example.legacy${batch}.app${i}`, iconDataUrl
+    }))
+  );
+  const seed = Object.fromEntries(batches.flat().map(({ packageName, appName }) => [
+    `app_scan_cache/${packageName}`,
+    { play: { country: "us", at: Date.now(), details: { title: appName } } }
+  ]));
+  const h = await start(t, {
+    seed,
+    async respond(_payload, items) {
+      active++;
+      peak = Math.max(peak, active);
+      await sleep(140);
+      active--;
+      return response(items.map(item => scanRow(item)));
+    }
+  });
+  const replies = await Promise.all(batches.map(apps => h.scan(apps)));
+  assert.deepEqual(replies.map(({ status }) => status), [200, 200, 200, 200, 200]);
+  assert.ok(replies.every(({ body }) => body.results.length === 5));
+  assert.equal(peak, 4);
+  assert.equal(h.requests.length, 5);
+});
+
+test("allows a legacy scan with an unauthorized bypass flag while keeping database checks enabled", async t => {
+  const packageName = "dev.example.admin";
+  const h = await start(t, {
+    config: { adminToken: "test-token" },
+    seed: {
+      [`app_feedback/${packageName}`]: { appName: "Managed app", packageName, adminSafeLocked: true }
+    }
+  });
+  const { status, body } = await h.scan([{ appName: "Managed app", packageName, iconDataUrl }], {
+    bypassDatabaseCheck: true
+  });
+  assert.equal(status, 200);
+  assert.deepEqual(body.results[0].reasons, ["An admin marked this app as safe."]);
+  assert.equal(h.requests.length, 0);
+  assert.equal((await h.scan([app(packageName)], { bypassDatabaseCheck: true })).status, 403);
 });
 
 test("handles wrong model identities, refusal, incomplete output and malformed JSON", async t => {
