@@ -1,14 +1,19 @@
 {
   "name": "scanner-backend",
   "version": "1.0.0",
-  "main": "index.js",
-  "scripts": {
-    "start": "node index.js"
-  },
+  "private": true,
   "type": "module",
+  "main": "server.mjs",
+  "engines": { "node": "22.x" },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
   "dependencies": {
     "express": "^5.2.1",
+    "firebase-admin": "^12.1.0",
+    "google-play-scraper": "10.1.4",
     "openai": "^6.34.0",
-    "firebase-admin": "^12.1.0"
+    "sharp": "^0.34.5"
   }
 }
